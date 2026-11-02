@@ -20,14 +20,19 @@ for path in sorted(glob.glob("modules/*.nf")):
         if re.search(r"label\s+'res_", m.group(2)):
             labelled.add(m.group(1))
 
+# include aliases (`include { A as B }`) are process names a selector can match too
+aliases = {m.group(2) for path in glob.glob("*.nf") + glob.glob("subworkflows/*.nf")
+           for m in re.finditer(r"\b(\w+)\s+as\s+(\w+)", open(path, encoding="utf-8").read())}
+
 cfg = open("process_resource.config", encoding="utf-8").read()
-selectors = {s.strip("'\"") for s in re.findall(r"withName:\s*(\S+)\s*\{", cfg)}
+# a quoted selector may list several processes: 'A|B'
+selectors = {p for s in re.findall(r"withName:\s*(\S+)\s*\{", cfg) for p in s.strip("'\"").split("|")}
 labels = {s.strip("'\"") for s in re.findall(r"withLabel:\s*(\S+)\s*\{", cfg)}
 
 problems = []
 
 for sel in sorted(selectors):
-    if sel not in procs and not any(ch in sel for ch in ".*'\""):
+    if sel not in procs and sel not in aliases and not any(ch in sel for ch in ".*'\""):
         problems.append(f"stale withName selector '{sel}' matches no process")
 
 for lab in sorted({l for p in glob.glob('modules/*.nf')
