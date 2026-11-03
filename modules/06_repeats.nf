@@ -143,10 +143,10 @@ process EDTA_RUN {
 
     # EDTA names the library after the input file, extension included
     if [ -f "${assembly}.EDTA.TElib.fa" ]; then
-      cp "${assembly}.EDTA.TElib.fa" edta_output/edta_lib.fa
+        cp "${assembly}.EDTA.TElib.fa" edta_output/edta_lib.fa
     else
-      # EDTA moves outputs between release versions; fall back to a search.
-      find . -name "*.EDTA.TElib.fa" -exec cp {} edta_output/edta_lib.fa \\;
+        # EDTA 2.3 names it after the .mod copy (<assembly>.mod.EDTA.TElib.fa); the image has no find
+        cp *.EDTA.TElib.fa edta_output/edta_lib.fa
     fi
 
     if [ ! -s edta_output/edta_lib.fa ]; then
