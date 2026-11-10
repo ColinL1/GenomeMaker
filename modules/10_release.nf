@@ -64,13 +64,18 @@ process CURATE_PRODUCTS {
 
     script:
     def offline = params.uniprot_offline.toString().toBoolean() ? '--offline' : ''
+    // Nextflow does not hash bin/ scripts: the script's checksum in the command makes -resume rerun this step after an edit
+    def script_md5 = file("${projectDir}/bin/curate_products.py").text.md5()
     """
+    # curate_products.py md5 ${script_md5}
     if [ -s ${cache} ]; then cp ${cache} uniprot_cache.json; fi
     ann=\$(ls ${anno}/annotate_results/*.annotations.txt | head -1)
     need=\$(ls ${anno}/annotate_results/Gene2Products.need-curating.txt 2>/dev/null || echo NO_NEED_CURATING)
     cat fixed/* > fixedproducts.txt
-    # GO term and InterPro domain names (funannotate database): products equal to one are curated too
-    curate_products.py ${offline} ${lookup_all} \$ann \$need ${draft} uniprot_cache.json product_curation.tsv fixedproducts.txt \
+    # GO term and InterPro domain names (funannotate database): products equal to one are curated too;
+    # funannotate's curated name list: genes whose symbol is not in it are curated
+    curate_products.py ${offline} ${lookup_all} --curated ${funannotate_db}/ncbi_cleaned_gene_products.txt \
+      \$ann \$need ${draft} uniprot_cache.json product_curation.tsv fixedproducts.txt \
       ${funannotate_db}/go.obo ${funannotate_db}/interpro.tsv
     test -s product_curation.tsv
 
