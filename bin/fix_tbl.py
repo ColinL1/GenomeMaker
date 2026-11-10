@@ -24,8 +24,9 @@
     gene's mRNAs and CDSs ('remove' also drops the gene symbol); a product table2asn still rewrote in the
     preflight run (its .fixedproducts) gets table2asn's own name, so the final run rewrites none;
   - human chromosome-ORF gene symbols (CXorf38 ...) and symbols containing 'like' (PC3LIKE) are removed;
-  - mRNA and CDS features of genes whose span equals another gene's span get gene cross-references
-    (locus_tag, and gene symbol if any), so they are unambiguous (SEQ_FEAT.MissingGeneXref);
+  - every mRNA, CDS, tRNA, rRNA and ncRNA gets its gene's cross-reference (locus_tag, and gene symbol if
+    any): table2asn otherwise links it to the smallest gene on its strand containing it, which for nested
+    or equal-span genes can be another gene (SEQ_FEAT.MissingGeneXref);
   - with --strip-gene-suffix: funannotate's '_N' suffix (added when one symbol is assigned to several
     genes) is removed from every gene symbol, so /gene is the symbol itself (NCBI BAD_GENE_NAME: > 10
     characters only because of the suffix); locus_tags stay the unique IDs.
@@ -287,22 +288,19 @@ for l in (open(ecn_p) if ecn_p else []):
 # NCBI BAD_GENE_NAME in a non-human submission.
 BAD_SYMBOL = re.compile(r'^C(\d+|X|Y)orf\d+(_\d+)?$|like', re.I)
 
-span_count = collections.Counter()
-for b in blocks:
-    if b[0] == 'feat' and b[1][0].split('\t')[2] == 'gene':
-        span_count[(b[2], b[1][0].split('\t')[0].strip('<>'), b[1][0].split('\t')[1].strip('<>'))] += 1
+
+# Every mRNA and CDS gets its gene's cross-reference (locus_tag, and the gene symbol if any: a locus_tag
+# alone on a named gene is SEQ_FEAT.GeneXrefWithoutLocus). Without it table2asn links an mRNA/CDS to the
+# smallest gene on its strand that contains it, which can be another gene (nested or equal-span genes)
 cur_xref = None
 for b in blocks:
     if b[0] != 'feat':
         out.extend(b[1])
         continue
     if b[1][0].split('\t')[2] == 'gene':
-        g = b[1][0].split('\t')
         q = {l.split('\t')[3]: l.split('\t')[4] for l in b[1] if l.startswith('\t\t\t') and len(l.split('\t')) > 4}
-        cur_xref = None
-        if span_count[(b[2], g[0].strip('<>'), g[1].strip('<>'))] > 1:
-            cur_xref = [('locus_tag', q.get('locus_tag'))] + \
-                ([('gene', q['gene'])] if 'gene' in q and not BAD_SYMBOL.search(q['gene']) else [])
+        cur_xref = [('locus_tag', q.get('locus_tag'))] + \
+            ([('gene', q['gene'])] if 'gene' in q and not BAD_SYMBOL.search(q['gene']) else [])
     ls = b[1]
     first = ls[0].split('\t')
     ftype = first[2]
@@ -342,7 +340,7 @@ for b in blocks:
                 cnt[f'product_trailing_char_removed_{ftype}'] += 1
                 l = f'\t\t\t{key}\t{val}'
         new.append(l)
-    if ftype in ('mRNA', 'CDS') and cur_xref:
+    if ftype in ('mRNA', 'CDS', 'tRNA', 'rRNA', 'ncRNA') and cur_xref:
         last_q = max(i for i, x in enumerate(new) if x.startswith('\t\t\t') or i == 0)
         for k, v in reversed(cur_xref):
             if not any(l.split('\t')[3:4] == [k] for l in quals):

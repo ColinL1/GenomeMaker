@@ -14,13 +14,23 @@ order and its rows carry the gene span, so the suffix is the only link. Isoforms
 (e.g. several 'hypothetical protein') share a key and must carry identical values in the .tbl; the
 number of rows per key must equal the number of .tbl mRNAs. Genes in one file but not the other stop the run (rRNA fragments are removed from the GFF3 and annotations.txt by drop_loci.py before).
 
+Before that, every annotations.txt mRNA row is checked against the .tbl's gene of its transcript.
+funannotate writes annotations.txt from its GenBank file, where an mRNA is linked to the smallest gene on
+its strand containing it; for nested genes that can be another gene. Rows carry no transcript ID, so a
+row is matched by its mRNA sequence (either orientation: minus-strand rows are reverse-complemented) to
+funannotate's mrna-transcripts.fa. A row whose gene is not among its matches' .tbl genes is moved to that
+gene (GeneID, Contig/Start/Stop/Strand from the gene's rows, else its .tbl span); TranscriptIDs of the
+genes involved are renumbered <gene>-T1.. in file order. No match, or matches in several other genes,
+stop the run.
+
 usage: sync_release_files.py final.tbl in.gff3 in.annotations.txt out.gff3 out.annotations.txt report.tsv
+       mrna-transcripts.fa
 """
 import collections
 import re
 import sys
 
-tbl_p, gff_in, ann_in, gff_out, ann_out, rep = sys.argv[1:7]
+tbl_p, gff_in, ann_in, gff_out, ann_out, rep, mrna_fa = sys.argv[1:8]
 
 
 def esc(v):
@@ -123,6 +133,70 @@ with open(gff_out, 'w') as o:
 # ---- annotations.txt (mRNA rows; isoforms in the same order as the .tbl's mRNAs)
 rows = [l.rstrip('\n').split('\t') for l in open(ann_in)]
 hd = {k: i for i, k in enumerate(rows[0])}
+
+# rows to the .tbl gene of their transcript (matched by mRNA sequence)
+RC = str.maketrans('ACGTNacgtn', 'TGCANtgcan')
+
+
+def canon(s):
+    s = s.upper()
+    return min(s, s.translate(RC)[::-1])
+
+
+tx_gene = {tid: lt for lt, g in genes.items() for tid in g['mrnas']}
+seq_tx = collections.defaultdict(set)
+name = None
+parts = []
+for line in list(open(mrna_fa)) + ['>']:
+    line = line.strip()
+    if line.startswith('>'):
+        if name in tx_gene:
+            seq_tx[canon(''.join(parts))].add(name)
+        name, parts = (line[1:].split() or [None])[0], []
+    else:
+        parts.append(line)
+moved = collections.defaultdict(list)            # target gene -> rows moved there
+touched = set()
+keep = [rows[0]]
+for r in rows[1:]:
+    if r[hd['Feature']] != 'mRNA':
+        keep.append(r)
+        continue
+    cands = {tx_gene[t] for t in seq_tx.get(canon(r[hd['mRNA']]), ())}
+    if not cands:
+        sys.exit(f"ERROR: annotations.txt row {r[hd['TranscriptID']]}: mRNA sequence matches no mRNA of the final .tbl")
+    if r[hd['GeneID']] in cands:
+        keep.append(r)
+        continue
+    if len(cands) > 1:
+        sys.exit(f"ERROR: annotations.txt row {r[hd['TranscriptID']]}: gene not in the .tbl's genes of its mRNA "
+                 f"sequence, which are several ({', '.join(sorted(cands))})")
+    lt = cands.pop()
+    touched |= {r[hd['GeneID']], lt}
+    print(f"annotations.txt row {r[hd['TranscriptID']]} moved to gene {lt} (.tbl gene of its transcript)")
+    r[hd['GeneID']] = lt
+    moved[lt].append(r)
+    cnt['annotations_row_moved_to_tbl_gene'] += 1
+rows = keep
+if moved:
+    # each moved row after the last row of its new gene (or, without one, at the end), with that gene's span
+    for lt, rs in moved.items():
+        idx = [i for i, r in enumerate(rows) if r[hd['GeneID']] == lt]
+        ref = rows[idx[0]] if idx else None
+        for r in rs:
+            if ref:
+                for col in ('Contig', 'Start', 'Stop', 'Strand'):
+                    r[hd[col]] = ref[hd[col]]
+            else:
+                s = genes[lt]['span']
+                r[hd['Start']], r[hd['Stop']] = str(s[0]), str(s[1])
+        at = idx[-1] + 1 if idx else len(rows)
+        rows[at:at] = rs
+    n = collections.Counter()
+    for r in rows[1:]:
+        if r[hd['Feature']] == 'mRNA' and r[hd['GeneID']] in touched:
+            n[r[hd['GeneID']]] += 1
+            r[hd['TranscriptID']] = f"{r[hd['GeneID']]}-T{n[r[hd['GeneID']]]}"
 
 
 def variant(product):

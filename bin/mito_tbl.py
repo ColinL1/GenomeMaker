@@ -7,8 +7,9 @@ NCBI: organelle sequences go in the same submission as the genome, labelled in t
 
 usage: mito_tbl.py mitogenome.fasta mitogenome.liftoff.gff3 mito_gene_check.tsv LOCUS_PREFIX out.fsa out.tbl
 The sequence ID is <LOCUS_PREFIX>_mtDNA (not 'MT' or 'mitogenome': NCBI's discrepancy report flags both
-as SUSPICIOUS_SEQUENCE_ID). Genes get locus tags <PREFIX>_MT01, _MT02, ... in genome order. CDS split by
-introns become joins.
+as SUSPICIOUS_SEQUENCE_ID). Genes get locus tags <PREFIX>_MT01, _MT02, ... in genome order; every CDS,
+rRNA and tRNA carries its gene's locus_tag (and gene symbol) as a cross-reference. CDS split by introns
+become joins.
 
 Source modifiers: [topology=circular] because both mitogenome routes (stage 05) only pass on a circular
 molecule (GetOrganelle 'circular genome', MitoHiFi circularised), and MITO_ROTATE keeps that single
@@ -72,6 +73,10 @@ for i, (gid, g) in enumerate(sorted(genes.items(), key=lambda x: x[1]['start']),
             c = loc(x, y, s)
             lines.append(f'{c[0]}\t{c[1]}' + (f'\t{t}' if k == 0 else ''))
         lines.append(f'\t\t\tproduct\t{segs[0][3]}')
+        # gene cross-reference on every feature: tRNA genes lie inside protein-coding genes on the same strand
+        if g['biotype'] == 'protein_coding' and g['name']:
+            lines.append(f'\t\t\tgene\t{g["name"]}')
+        lines.append(f'\t\t\tlocus_tag\t{prefix}_MT{i:02d}')
         if t == 'CDS':   # NCBI requires a protein_id on every CDS (same gnl|ncbi| style as funannotate's)
             lines.append(f'\t\t\tprotein_id\tgnl|ncbi|{prefix}_MT{i:02d}')
     if not types:

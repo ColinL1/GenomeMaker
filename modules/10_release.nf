@@ -209,7 +209,10 @@ process FIX_TBL {
     path "rrna_decisions.tsv", emit: rrna     // rRNA fragments: partial ends or removed (RELEASE_SETS removes the same genes)
 
     script:
+    // Nextflow does not hash bin/ scripts: the script's checksum in the command makes -resume rerun this step after an edit
+    def script_md5 = file("${projectDir}/bin/fix_tbl.py").text.md5()
     """
+    # fix_tbl.py md5 ${script_md5}
     mkdir -p anno_fixed/annotate_results
     for f in ${anno}/annotate_results/*; do ln -s \$(readlink -f \$f) anno_fixed/annotate_results/; done
     base=\$(basename ${anno}/annotate_results/*.stats.json .stats.json)
@@ -248,7 +251,10 @@ process MITO_TBL {
     path "mt.tbl", emit: tbl
 
     script:
+    // Nextflow does not hash bin/ scripts: the script's checksum in the command makes -resume rerun this step after an edit
+    def script_md5 = file("${projectDir}/bin/mito_tbl.py").text.md5()
     """
+    # mito_tbl.py md5 ${script_md5}
     mito_tbl.py ${mito_fasta} ${mito_gff} ${mito_check} ${params.locus_tag ?: 'MITO'} mt.fsa mt.tbl
     """
 
@@ -330,7 +336,8 @@ process TABLE2ASN {
 
 // The release annotation files, made to agree with the submission: rRNA fragments FIX_TBL removed are
 // removed, then GFF3 and annotations.txt take gene spans, symbols, products and EC numbers from the
-// final .tbl (sync_release_files.py), and the .gbk is table2asn's GenBank flatfile of the .sqn.
+// final .tbl, and annotations.txt rows funannotate linked to another (nested) gene are moved to the .tbl's
+// gene (sync_release_files.py); the .gbk is table2asn's GenBank flatfile of the .sqn.
 process RELEASE_SETS {
     label 'res_light'
     tag   "release_sets"
@@ -353,14 +360,17 @@ process RELEASE_SETS {
     path "sync_release_files.tsv"
 
     script:
+    // Nextflow does not hash bin/ scripts: the script's checksum in the command makes -resume rerun this step after an edit
+    def script_md5 = file("${projectDir}/bin/sync_release_files.py").text.md5()
     """
+    # sync_release_files.py md5 ${script_md5}
     base=\$(basename ${anno}/annotate_results/*.gff3 .gff3)
     mkdir -p sets final dropped
     for x in gff3 annotations.txt; do
         drop_loci.py ${rrna} ${anno}/annotate_results/\$base.\$x dropped/\$base.\$x
     done
     sync_release_files.py ${fixed}/annotate_results/\$base.tbl dropped/\$base.gff3 dropped/\$base.annotations.txt \\
-      final/\$base.gff3 final/\$base.annotations.txt sync_release_files.tsv
+      final/\$base.gff3 final/\$base.annotations.txt sync_release_files.tsv ${anno}/annotate_results/\$base.mrna-transcripts.fa
     cp final/\$base.annotations.txt sets/
     cp ${gbf} sets/\$base.gbk
     [ -s ${rrna} ] && cp ${rrna} sets/rrna_decisions.tsv
