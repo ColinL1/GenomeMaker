@@ -138,6 +138,9 @@ workflow CORAL_GENOME_PIPELINE {
         if (!(params.braker4_executor in ['local', 'slurm'])) {
             error "braker4_executor must be 'local' or 'slurm', not '${params.braker4_executor}'"
         }
+        if (params.braker4_force_augustus.toString().toBoolean() && !params.braker4_no_cleanup.toString().toBoolean()) {
+            error "braker4_force_augustus=true needs braker4_no_cleanup=true: BRAKER4's cleanup deletes the AUGUSTUS and GeneMark-ETP gene sets it uses"
+        }
         if (params.run_haplotig_scan.toString().toBoolean() && !params.n_chromosome_scaffolds) {
             error "run_haplotig_scan=true needs --n_chromosome_scaffolds (the chromosome-scale scaffolds the copies are searched on)"
         }

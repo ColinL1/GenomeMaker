@@ -298,41 +298,68 @@ process BRAKER4_RUN {
 
     script:
     def sample = params.species_name
+    // Snakemake state lives outside the task dir, so a rerun of this task continues it
+    def braker_workdir = params.braker4_workdir ?: "${workflow.workDir}/braker4/${sample}"
     def on_slurm = params.braker4_executor == 'slurm'
     // slurm: per-rule node size for BRAKER4 ([SLURM_ARGS]) and the executor flags
     def slurm_ini = on_slurm
-        ? "printf '[SLURM_ARGS]\\ncpus_per_task = ${params.braker4_slurm_cpus}\\nmem_of_node = ${params.braker4_slurm_mem_mb}\\nmax_runtime = ${params.braker4_slurm_runtime}\\n' >> config.ini"
+        ? "printf '[SLURM_ARGS]\\ncpus_per_task = ${params.braker4_slurm_cpus}\\nmem_of_node = ${params.braker4_slurm_mem_mb}\\nmax_runtime = ${params.braker4_slurm_runtime}\\n' >> config.ini.new"
         : ''
+    // --cores, not cpus_per_task, sets the threads of the GeneMark/ProtHint rules (threads: workflow.cores);
+    // BRAKER4 has no localrules, so on slurm nothing runs on this task's own CPUs
     def executor_args = on_slurm
         ? "--executor slurm --jobs ${params.braker4_slurm_jobs} --max-status-checks-per-second 0.5 " +
           "--default-resources slurm_partition=${params.braker4_slurm_partition} mem_mb=${params.braker4_slurm_mem_mb}" +
-          (params.project ? " slurm_account=${params.project}" : '') + " tmpdir=\"'\$PWD/tmp'\" " +
+          (params.project ? " slurm_account=${params.project}" : '') + " tmpdir=\"'\$BWORK/tmp'\" " +
           "--set-resources run_tsebra:mem_mb=48000 run_tsebra_etp_per_run:mem_mb=48000 " +
-          "--restart-times 3 --rerun-incomplete --keep-going --cores ${task.cpus}"
+          "--restart-times 3 --rerun-incomplete --keep-going --cores ${params.braker4_slurm_cpus}"
         : "--cores ${task.cpus}"
+    // BRAKER4's cleanup deletes the AUGUSTUS and GeneMark-ETP gene sets (needed by force_augustus)
+    def no_cleanup = params.braker4_no_cleanup.toString().toBoolean()
+    // TSEBRA's merge extended by all AUGUSTUS genes plus the GeneMark-ETP training genes,
+    // as the BRAKER developers advise when TSEBRA keeps too few genes (BRAKER issue #634)
+    def force_augustus = params.braker4_force_augustus.toString().toBoolean()
+    // force_augustus BUSCO rescue: compleasm runs as its own SLURM job on slurm (this task has few CPUs)
+    def compleasm_cmd = on_slurm
+        ? "sbatch --wait --parsable -J force_compleasm -p ${params.braker4_slurm_partition}" +
+          (params.project ? " -A ${params.project}" : '') +
+          " -c ${params.braker4_slurm_cpus} --mem ${params.braker4_slurm_mem_mb} -t 180" +
+          " -o \"\$OUT/force_compleasm.slurm.log\" --wrap \"bash -c 'force_compleasm ${params.braker4_slurm_cpus}'\""
+        : "force_compleasm ${task.cpus}"
     """
     set -euo pipefail
     export PATH="${params.braker4_snakemake_env}/bin:\$PATH"
+    BRAKER4_DIR="${params.braker4_dir}"
+    TASK_DIR=\$PWD
+    GENOME=\$(readlink -f ${assembly})
+    BAM=\$(readlink -f ${rnaseq_bam})
+    PROT_REFS=\$(readlink -f ${protein_refs})
+
+    BWORK="${braker_workdir}"
+    mkdir -p "\$BWORK"
+    cd "\$BWORK"
     if [ "${params.braker4_executor}" = slurm ]; then
         python3 -c 'import snakemake_executor_plugin_slurm' 2>/dev/null || {
             echo "ERROR: braker4_executor=slurm needs snakemake-executor-plugin-slurm in ${params.braker4_snakemake_env}" >&2; exit 1; }
-        mkdir -p tmp   # rules spill sort files to \$TMPDIR; the task dir is shared and bound
+        mkdir -p tmp   # rules spill sort files to \$TMPDIR; the BRAKER4 dir is shared and bound
     fi
-    BRAKER4_DIR="${params.braker4_dir}"
 
-    GENOME=\$(readlink -f ${assembly})
-    BAM=\$(readlink -f ${rnaseq_bam})
+    # A rewritten but unchanged file gets a new mtime, and Snakemake would rerun the rules that read it
+    replace_if_changed() { if cmp -s "\$1.new" "\$1"; then rm "\$1.new"; else mv "\$1.new" "\$1"; fi; }
+
     # GeneMark-ETP aborts on repeated protein IDs: keep the first record per ID
-    awk '/^>/{ keep = !seen[\$1]++ } keep' ${protein_refs} > proteins_dedup.faa
+    awk '/^>/{ keep = !seen[\$1]++ } keep' "\$PROT_REFS" > proteins_dedup.faa.new
+    replace_if_changed proteins_dedup.faa
     PROT=\$(readlink -f proteins_dedup.faa)
 
     # the soft-masked assembly serves as both genome and genome_masked
-    cat > samples.csv <<-EOF
+    cat > samples.csv.new <<-EOF
     sample_name,genome,genome_masked,protein_fasta,bam_files,fastq_r1,fastq_r2,sra_ids,varus_genus,varus_species,isoseq_bam,isoseq_fastq,busco_lineage,reference_gtf
     ${sample},\$GENOME,\$GENOME,\$PROT,\$BAM,,,,,,,,${params.busco_lineage},
     EOF
+    replace_if_changed samples.csv
 
-    cat > config.ini <<-EOF
+    cat > config.ini.new <<-EOF
     [paths]
     samples_file = samples.csv
     augustus_config_path = augustus_config
@@ -345,31 +372,139 @@ process BRAKER4_RUN {
     skip_busco = 0
     run_omark = 0
     run_ncrna = 0
-    no_cleanup = 0
+    no_cleanup = ${no_cleanup ? 1 : 0}
     EOF
     ${slurm_ini}
+    replace_if_changed config.ini
 
-    # Bind every directory the containers must see: the task dir, the real
+    # Bind every directory the containers must see: the BRAKER4 working dir, the real
     # locations of the staged inputs, and the BRAKER4 checkout (download cache).
-    BINDS=\$(printf '%s\\n' "\$PWD" "\$(dirname \$GENOME)" "\$(dirname \$BAM)" "\$(dirname \$PROT)" "\$BRAKER4_DIR" | sort -u | sed 's/^/-B /' | tr '\\n' ' ')
+    BINDS=\$(printf '%s\\n' "\$BWORK" "\$(dirname \$GENOME)" "\$(dirname \$BAM)" "\$(dirname \$PROT)" "\$BRAKER4_DIR" | sort -u | sed 's/^/-B /' | tr '\\n' ' ')
 
-    snakemake -s "\$BRAKER4_DIR/Snakefile" \\
-      ${executor_args} \\
-      --use-apptainer \\
-      --apptainer-prefix "\${NXF_APPTAINER_CACHEDIR:-\$PWD/apptainer_cache}" \\
-      --apptainer-args "\$BINDS" \\
-      --latency-wait 120
+    # A killed run (e.g. Nextflow cancelled) leaves its lock and may leave rule jobs running
+    if [ -n "\$(ls -A .snakemake/locks 2>/dev/null)" ]; then
+        cat >&2 <<-EOF
+    ERROR: the BRAKER4 folder is locked by an earlier Snakemake run (killed, or still running):
+      \$BWORK
+    1. Cancel that run's SLURM jobs still running in the folder:
+         squeue -u \$USER -h -o "%i %j %Z" | awk '\\\$3 == "\$BWORK"'
+         scancel <job ids>
+    2. Unlock the folder:
+         cd \$BWORK && ${params.braker4_snakemake_env}/bin/snakemake -s \$BRAKER4_DIR/Snakefile --cores 1 --unlock
+    3. Resume the Nextflow run (-resume).
+    Jobs of yours in the folder now:
+    \$(squeue -u "\$USER" -h -o "%i %j %Z" 2>/dev/null | awk -v d="\$BWORK" '\$3 == d' || true)
+    EOF
+        exit 1
+    fi
 
-    RES=output/${sample}/results
+    APPTAINER_PREFIX="\${NXF_APPTAINER_CACHEDIR:-\$BWORK/apptainer_cache}"
+    # mtime only: a rule reruns when an input is newer than its outputs, not when an input path changes
+    run_snakemake() {
+        snakemake -s "\$BRAKER4_DIR/Snakefile" \\
+          ${executor_args} \\
+          --rerun-triggers mtime \\
+          --use-apptainer \\
+          --apptainer-prefix "\$APPTAINER_PREFIX" \\
+          --apptainer-args "\$BINDS" \\
+          --latency-wait 120 "\$@"
+    }
+
+    OUT=\$BWORK/output/${sample}
+    if [ "${force_augustus}" = true ]; then
+        # Stop at BRAKER4's TSEBRA merge, replace it, then BRAKER4 runs its own steps from
+        # best_by_compleasm on (BUSCO rescue, stop-codon filter, normalize, UTRs, gene support)
+        run_snakemake output/${sample}/braker.tsebra.raw.gtf
+        # BRAKER4's TSEBRA container; Snakemake names an image after the md5 of its URI
+        URI=\$(grep -oP "'braker3_image':\\s*'\\K[^']+" "\$BRAKER4_DIR/Snakefile")
+        IMG="\$APPTAINER_PREFIX/\$(printf %s "\$URI" | md5sum | cut -c1-32).simg"
+        APPTAINER=\$(command -v apptainer || command -v singularity)
+        LIB=\$BRAKER4_DIR/shared_data/busco_downloads/lineages
+        run_img() { \$APPTAINER exec \$BINDS "\$IMG" "\$@"; }
+        tsebra_keep() {  # gene sets to keep, output GTF
+            run_img tsebra.py -k "\$1" -o "\$2.tmp" -q
+            run_img /opt/TSEBRA/bin/rename_gtf.py --gtf "\$2.tmp" --out "\$2"
+            rm -f "\$2.tmp"
+        }
+        # An unchanged file keeps its mtime, so a rerun skips the protein and compleasm steps below
+        tsebra_keep "\$OUT/augustus.hints.fixed.gtf,\$OUT/GeneMark-ETP/training.gtf" "\$OUT/force_augustus.gtf.new"
+        replace_if_changed "\$OUT/force_augustus.gtf"
+
+        # BUSCO rescue as in BRAKER4's best_by_compleasm (which keeps a set this complete unchanged):
+        # BUSCOs the forced set misses and GeneMark-ETP has complete (compleasm, protein mode)
+        for s in force_augustus:\$OUT/force_augustus.gtf force_genemark:\$OUT/GeneMark-ETP/genemark.gtf; do
+            if [ ! "\$OUT/\${s%%:*}.aa" -nt "\${s#*:}" ]; then
+                run_img python3 /opt/Augustus/scripts/getAnnoFastaFromJoingenes.py \\
+                  -g "\$OUT/genome.fa" -f "\${s#*:}" -o "\$OUT/\${s%%:*}.tmp" -s True > /dev/null
+                mv "\$OUT/\${s%%:*}.tmp.aa" "\$OUT/\${s%%:*}.aa.new"
+                rm -f "\$OUT/\${s%%:*}".tmp.*
+                replace_if_changed "\$OUT/\${s%%:*}.aa"
+            fi
+        done
+        force_compleasm() {  # threads
+            for s in force_augustus force_genemark; do
+                if [ ! "\$OUT/\${s}_compleasm/full_table.tsv" -nt "\$OUT/\$s.aa" ]; then
+                    rm -rf "\$OUT/\${s}_compleasm"
+                    run_img compleasm.py protein -p "\$OUT/\$s.aa" -l ${params.busco_lineage} -t "\$1" \\
+                      -o "\$OUT/\${s}_compleasm" --library_path "\$LIB"
+                fi
+            done
+        }
+        if [ ! "\$OUT/force_augustus_compleasm/full_table.tsv" -nt "\$OUT/force_augustus.aa" ] ||
+           [ ! "\$OUT/force_genemark_compleasm/full_table.tsv" -nt "\$OUT/force_genemark.aa" ]; then
+            export OUT APPTAINER BINDS IMG LIB
+            export -f force_compleasm run_img
+            ${compleasm_cmd}
+        fi
+        awk -F'\\t' 'FNR == 1 { f++ } /^#/ { next }
+            f == 1 { st[\$1] = st[\$1] "," \$2 }
+            f == 2 && (\$2 == "Single" || \$2 == "Duplicated") && st[\$1] !~ /Single|Duplicated|Fragmented/ { print \$3 }' \\
+          "\$OUT/force_augustus_compleasm/full_table.tsv" "\$OUT/force_genemark_compleasm/full_table.tsv" \\
+          | sort -u > "\$OUT/force_busco_tx.lst"
+        awk 'NR == FNR { k[\$1] = 1; next } match(\$0, /transcript_id "[^"]+"/) { if (substr(\$0, RSTART + 15, RLENGTH - 16) in k) print }' \\
+          "\$OUT/force_busco_tx.lst" "\$OUT/GeneMark-ETP/genemark.gtf" > "\$OUT/force_genemark_busco.gtf"
+        # A rerun gives the same file and leaves the later rules alone. braker.tsebra.raw.gtf newer than
+        # force_augustus.log (written after each replacement), or without it, is a new TSEBRA merge: kept aside
+        if [ ! -f "\$OUT/force_augustus.log" ] || [ "\$OUT/braker.tsebra.raw.gtf" -nt "\$OUT/force_augustus.log" ]; then
+            mv "\$OUT/braker.tsebra.raw.gtf" "\$OUT/braker.tsebra.merge.gtf"
+        fi
+        # TSEBRA's merge kept too: its GeneMark-ETP models that AUGUSTUS lacks stay in (docs/force_step_fix.md).
+        # The -k order sets the transcript order, on which BRAKER4's UTR assignment (stringtie2utr) depends
+        KEEP="\$OUT/augustus.hints.fixed.gtf,\$OUT/GeneMark-ETP/training.gtf"
+        if [ -s "\$OUT/force_genemark_busco.gtf" ]; then KEEP="\$KEEP,\$OUT/force_genemark_busco.gtf"; fi
+        tsebra_keep "\$KEEP,\$OUT/braker.tsebra.merge.gtf" "\$OUT/braker.tsebra.raw.gtf.new"
+        replace_if_changed "\$OUT/braker.tsebra.raw.gtf"
+        genes() { awk -F'\\t' '\$3 == "gene"' "\$1" | wc -l; }
+        {
+            echo "braker4_force_augustus: tsebra.py -k augustus.hints.fixed.gtf,GeneMark-ETP/training.gtf[,force_genemark_busco.gtf],braker.tsebra.merge.gtf (BRAKER issue #634)"
+            echo "TSEBRA merge (braker.tsebra.merge.gtf): \$(genes "\$OUT/braker.tsebra.merge.gtf") genes"
+            echo "AUGUSTUS (augustus.hints.fixed.gtf): \$(genes "\$OUT/augustus.hints.fixed.gtf") genes"
+            echo "GeneMark-ETP training genes: \$(grep -oE 'gene_id "[^"]+"' "\$OUT/GeneMark-ETP/training.gtf" | sort -u | wc -l)"
+            echo "AUGUSTUS + training (force_augustus.gtf): \$(genes "\$OUT/force_augustus.gtf") genes"
+            echo "BUSCOs (compleasm ${params.busco_lineage}) missing there and complete in GeneMark-ETP: \$(wc -l < "\$OUT/force_busco_tx.lst"), their GeneMark transcripts kept (force_busco_tx.lst)"
+            echo "with TSEBRA's merge, used as braker.tsebra.raw.gtf: \$(genes "\$OUT/braker.tsebra.raw.gtf") genes"
+        } > "\$OUT/force_augustus.log"
+    elif [ -f "\$OUT/braker.tsebra.merge.gtf" ]; then
+        # force_augustus turned off: back to BRAKER4's TSEBRA merge, newer than the later rules' outputs
+        mv "\$OUT/braker.tsebra.merge.gtf" "\$OUT/braker.tsebra.raw.gtf"
+        touch "\$OUT/braker.tsebra.raw.gtf"
+        rm -f "\$OUT/force_augustus.log"
+    fi
+    run_snakemake
+
+    RES=\$OUT/results
+    cd "\$TASK_DIR"
     mkdir -p braker
     gunzip -c \$RES/braker.gtf.gz > braker/braker.gtf
     cp -r \$RES braker/results
-    cat .snakemake/log/*.snakemake.log > braker/braker.log
+    if [ "${force_augustus}" = true ]; then cp "\$OUT/force_augustus.log" braker/results/; fi
+    cat "\$(ls -t \$BWORK/.snakemake/log/*.snakemake.log | head -1)" > braker/braker.log
 
     cat <<-END_VERSIONS > versions.yml
     "${task.process}":
         braker4: "\$(git -C "\$BRAKER4_DIR" describe --tags --always 2>/dev/null || echo unknown)"
         snakemake: "\$(snakemake --version)"
+        force_augustus: "${force_augustus}"
     END_VERSIONS
     """
 
