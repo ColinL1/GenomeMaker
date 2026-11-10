@@ -313,10 +313,11 @@ def read_braker_utr(path):
 
 
 def read_validated(path):
-    """Returns (cds, agat_parent, mrna_src, trna_blocks, pseudo_blocks, rfam_blocks)."""
+    """Returns (cds, agat_parent, mrna_src, trna_blocks, pseudo_blocks, rfam_blocks, collapsed)."""
     cds = collections.defaultdict(list)      # mRNA -> [(a, b, phase)]
     parent = {}                              # mRNA -> AGAT gene
     src = {}
+    collapsed = {}                           # mRNA removed by agat_sp_merge_annotations -> mRNA kept
     lines_by_id = collections.defaultdict(list)
     children = collections.defaultdict(list)
     tops = []
@@ -330,6 +331,9 @@ def read_validated(path):
         if f[2] == 'mRNA':
             parent[at['ID']] = at['Parent']
             src[at['ID']] = f[1]
+            for m in at.get('merged_ID', '').split(','):
+                if m:
+                    collapsed[m] = at['ID']
         elif f[2] == 'CDS' and f[1] in ('AUGUSTUS', 'GeneMark.hmm3', 'gmst'):
             for p in at['Parent'].split(','):
                 cds[p].append((int(f[3]), int(f[4]), int(f[7])))
@@ -358,7 +362,7 @@ def read_validated(path):
             trna.append(block)
         elif top[1] == 'Infernal':
             rfam.append(block)
-    return cds, parent, src, trna, pseudo, rfam
+    return cds, parent, src, trna, pseudo, rfam, collapsed
 
 
 def read_rm_intervals(path):
@@ -538,7 +542,19 @@ def main():
 
     lens, order, all_gaps, seqs = read_lengths(a.fasta)
     btx = read_braker_utr(a.braker_utr_gtf)
-    vcds, agat_parent, vsrc, trna_blocks, pseudo_blocks, rfam_blocks = read_validated(a.validated_gff)
+    vcds, agat_parent, vsrc, trna_blocks, pseudo_blocks, rfam_blocks, collapsed = read_validated(a.validated_gff)
+
+    # BRAKER4 can give the same CDS to transcripts of two genes; agat_sp_merge_annotations keeps one
+    # and names the other in merged_ID. Drop the removed copy, after checking its CDS is the kept one's.
+    for t, kept in sorted(collapsed.items()):
+        if t not in btx or t in vcds:
+            continue
+        if kept not in btx or merge_iv(btx[t]['CDS'] + btx[t]['stop_codon']) != \
+                merge_iv(btx[kept]['CDS'] + btx[kept]['stop_codon']):
+            FAIL.append(f'{t}: removed by AGAT merge as a copy of {kept}, but its BRAKER CDS differs')
+        else:
+            rep('duplicate_cds_collapsed_by_agat', t, f'copy of {kept}')
+        del btx[t]
 
     # ---------------- models, UTRs
     if set(btx) != set(vcds):
