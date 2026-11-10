@@ -155,6 +155,8 @@ process FUNANNOTATE_NCBI {
     if (params.ncbi_isolate)                     args << "--isolate '${params.ncbi_isolate}'"
     if (params.ncbi_strain)                      args << "--strain '${params.ncbi_strain}'"
     args << "--tbl2asn '-l ${linkage_evidence()}'"
+    // keep scaffolds using fewer than 4 bases, which funannotate otherwise refuses
+    if (params.funannotate_force.toString().toBoolean()) args << "--force"
     """
     export FUNANNOTATE_DB=\$(readlink -f ${funannotate_db})
     cp -r "\${AUGUSTUS_CONFIG_PATH:-/usr/local/config}" augustus_config

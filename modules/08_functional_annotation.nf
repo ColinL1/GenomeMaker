@@ -220,6 +220,8 @@ process FUNANNOTATE_ANNOTATE {
     // InterProScan and Phobius are optional (NO_FILE placeholder when skipped)
     def ipr_arg = (iprscan_xml     && !iprscan_xml.baseName.startsWith('NO_'))     ? "--iprscan ${iprscan_xml}"     : ""
     def pho_arg = (phobius_results && !phobius_results.baseName.startsWith('NO_')) ? "--phobius ${phobius_results}" : ""
+    // --force: keep scaffolds using fewer than 4 bases, which funannotate otherwise refuses
+    def force_arg = params.funannotate_force.toString().toBoolean() ? '--force' : ''
     """
     export FUNANNOTATE_DB=\$(readlink -f ${funannotate_db})
 
@@ -235,6 +237,7 @@ process FUNANNOTATE_ANNOTATE {
       --eggnog ${eggnog_anno} \\
       ${ipr_arg} \\
       ${pho_arg} \\
+      ${force_arg} \\
       --cpus ${task.cpus} \\
       -o final_anno
     
