@@ -31,6 +31,7 @@ include { READS_TO_FASTA ; TGS_GAPFILL ; GAPFILL_AGP ; GAPFILL_REPORT } from './
 include { MEDAKA_POLISH as MEDAKA_GAPFILL } from './modules/04_assembly_polish.nf'
 include { GFASTATS_QC as GFASTATS_GAPFILL } from './modules/02_multi_assembler.nf'
 include { BUSCO_ASSEMBLY as BUSCO_NUCLEAR } from './modules/02_multi_assembler.nf'
+include { FINAL_SNAIL }            from './modules/03f_final_snail.nf'
 include { RELEASE }                from './subworkflows/10_release.nf'
 include { linkage_evidence ; ncbi_linkage_terms } from './modules/10_release.nf'
 
@@ -173,6 +174,13 @@ workflow CORAL_GENOME_PIPELINE {
         if (!file("${blast_taxdump_path}/nodes.dmp").exists()) {
             error "BlobToolKit needs the NCBI new_taxdump folder: ${blast_taxdump_path} has no nodes.dmp. Set --blast_taxdump"
         }
+    }
+    def run_final_snail = params.final_snail_plot.toString().toBoolean()
+    if (run_final_snail && !params.taxon_id) {
+        error "final_snail_plot=true needs --taxon_id (blobtools create anchors the lineage with it). Set it, or --final_snail_plot false"
+    }
+    if (run_final_snail && !workflow.stubRun && !file("${blast_taxdump_path}/nodes.dmp").exists()) {
+        error "final_snail_plot=true needs the NCBI new_taxdump folder: ${blast_taxdump_path} has no nodes.dmp. Set --blast_taxdump, or --final_snail_plot false"
     }
     def diamond_db_path    = file(params.diamond_db)
     def trimmomatic_adapters_path = file(params.trimmomatic_adapters)
@@ -561,6 +569,11 @@ workflow CORAL_GENOME_PIPELINE {
     // CHECKPOINT of the final assembly: the numbers the summary and the methods report
     CHECKPOINT_FINAL(final_assembly_ch, 'final', params.busco_lineage, busco_offline_ch)
     versions_ch = versions_ch.mix(CHECKPOINT_FINAL.out.versions)
+    // Snail plot + BlobDir of the final assembly with its own BUSCO table -> 03f_final_snail
+    if (run_final_snail) {
+        FINAL_SNAIL(final_assembly_ch, CHECKPOINT_FINAL.out.busco_table, params.taxon_id, blast_taxdump_path)
+        versions_ch = versions_ch.mix(FINAL_SNAIL.out.versions)
+    }
     def final_qv_ch = channel.empty()
     if (params.run_polish_qc.toString().toBoolean()) {
         MERQURY_FINAL(final_assembly_ch, meryl_db_ch, 'final')
